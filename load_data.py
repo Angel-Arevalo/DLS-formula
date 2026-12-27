@@ -1,7 +1,7 @@
 
-from concurrent.futures import ProcessPoolExecutor, as_completed
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Union
 from urllib.parse import urljoin
 
 import pandas as pd
@@ -13,79 +13,76 @@ from get_players import get_player
 DATA_DIR = Path("Data")
 BASE_URL = "https://dlsinside.com/"
 LIST_URL = "https://dlsinside.com/players/dls27/169-27040/p/{}"
-MAX_WORKERS = 8
+MAX_WORKERS = 16
 
-def _ruta(pos: str) -> Path:
-    return DATA_DIR / f"{pos}.csv"
+_local = threading.local()
 
-def read_df_position(pos: str) -> pd.DataFrame:
-    return pd.read_csv(_ruta(pos))
+def _session() -> requests.Session:
+    if not hasattr(_local, "s"):
+        _local.s = requests.Session()
+        _local.s.headers["User-Agent"] = "Mozilla/5.0"
+    return _local.s
 
-def save_player(player: Union[str, pd.Series]) -> bool:
-    if isinstance(player, str):
-        print("Saving player from " + player)
-        player = get_player(player)
-
-    ruta = _ruta(player["position"])
-    fila = player.to_frame().T
-    linea = fila.to_csv(header=False, index=False, lineterminator="")
-
-    existe = ruta.exists()
-    if existe:
-        with ruta.open(encoding="utf-8") as f:
-            if any(l.rstrip("\r") == linea.rstrip("") for l in f):
-                return False
-
-    DATA_DIR.mkdir(exist_ok=True)
-    with ruta.open("a", encoding="utf-8", newline="") as f:
-        f.write(fila.to_csv(header=not existe, index=False, lineterminator=""))
-    return True
-
-def procesar_pagina(i: int) -> tuple[int, list[pd.Series], list[str]]:
-    url = LIST_URL.format(i)
-    jugadores: list[pd.Series] = []
-    errores: list[str] = []
-
-    with requests.Session() as session:
-        session.headers["User-Agent"] = "Mozilla/5.0"
-        resp = session.get(url, timeout=30)
-        resp.raise_for_status()
-
+def hrefs_de_pagina(i: int) -> list[str]:
+    resp = _session().get(LIST_URL.format(i), timeout=30)
+    resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
-    vistos = set()
-    for canvas in soup.select("canvas.canvas-player"):
-        for a in canvas.find_parents("a"):
-            href = a.get("href")
-            if href and href not in vistos:
-                vistos.add(href)
-                player_url = urljoin(BASE_URL, href)
-                try:
-                    jugadores.append(get_player(player_url))
-                except Exception as e:
-                    errores.append(f"{player_url}: {e}")
+    hrefs = {a["href"] for c in soup.select("canvas.canvas-player")
+             for a in c.find_parents("a", href=True)}
+    return [urljoin(BASE_URL, h) for h in hrefs]
 
-    return i, jugadores, errores
+class Guardador:
+    def __init__(self):
+        self.vistas: dict[str, set[str]] = {}
+
+    def _cargar(self, pos: str) -> set[str]:
+        if pos not in self.vistas:
+            ruta = DATA_DIR / f"{pos}.csv"
+            self.vistas[pos] = (
+                {l.rstrip("\r") for l in ruta.open(encoding="utf-8")}
+                if ruta.exists() else set()
+            )
+        return self.vistas[pos]
+
+    def guardar(self, player: pd.Series) -> bool:
+        pos = player["position"]
+        vistas = self._cargar(pos)
+        fila = player.to_frame().T
+        linea = fila.to_csv(header=False, index=False, lineterminator="")
+        if linea in vistas:
+            return False
+        ruta = DATA_DIR / f"{pos}.csv"
+        existe = ruta.exists()
+        DATA_DIR.mkdir(exist_ok=True)
+        with ruta.open("a", encoding="utf-8", newline="") as f:
+            f.write(fila.to_csv(header=not existe, index=False, lineterminator=""))
+        vistas.add(linea)
+        return True
 
 def save_players(inicio: int = 299, fin: int = 1296) -> None:
-    paginas_fallidas: list[int] = []
+    urls: set[str] = set()
+    paginas_fallidas = []
 
-    with ProcessPoolExecutor(max_workers=MAX_WORKERS, max_tasks_per_child=1) as pool:
-        futuros = {pool.submit(procesar_pagina, i): i for i in range(inicio, fin)}
-
-        for fut in as_completed(futuros):
-            i = futuros[fut]
+    with ThreadPoolExecutor(MAX_WORKERS) as pool:
+        futs = {pool.submit(hrefs_de_pagina, i): i for i in range(inicio, fin)}
+        for f in as_completed(futs):
             try:
-                _, jugadores, errores = fut.result()
+                urls.update(f.result())
             except Exception as e:
-                print(f"Página {i} falló: {e}", flush=True)
-                paginas_fallidas.append(i)
-                continue
+                paginas_fallidas.append(futs[f])
+                print(f"Página {futs[f]} falló: {e}", flush=True)
+        print(f"{len(urls)} jugadores por descargar", flush=True)
 
-            nuevos = sum(save_player(p) for p in jugadores)
-            print(f"Página {i}: {len(jugadores)} jugadores, {nuevos} nuevos, "
-                  f"{len(errores)} errores", flush=True)
-            for err in errores:
-                print("   ", err, flush=True)
+        g = Guardador()
+        nuevos = 0
+        futs = {pool.submit(get_player, u): u for u in urls}
+        for n, f in enumerate(as_completed(futs), 1):
+            try:
+                nuevos += g.guardar(f.result())
+            except Exception as e:
+                print(f"{futs[f]}: {e}", flush=True)
+            if n % 200 == 0:
+                print(f"{n}/{len(urls)} ({nuevos} nuevos)", flush=True)
 
     if paginas_fallidas:
         print("Páginas fallidas:", sorted(paginas_fallidas))
